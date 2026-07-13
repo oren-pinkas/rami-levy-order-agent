@@ -1,8 +1,10 @@
 # --- Secrets / session (NEVER commit) ---
-# Rami Levy session cookie + uid live here after a cart probe
+# Rami Levy auth bundle (bearer + ecomtoken + cookie) lives here
 probes/.session.env
 probes/.session.*
+probes/.cart_curl.txt
 *.session.env
+*.curl.txt
 # Any captured raw API responses that may include cookies/PII
 *.raw.json
 secrets/
