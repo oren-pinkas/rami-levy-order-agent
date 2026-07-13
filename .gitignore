@@ -1,0 +1,24 @@
+# --- Secrets / session (NEVER commit) ---
+# Rami Levy session cookie + uid live here after a cart probe
+probes/.session.env
+probes/.session.*
+*.session.env
+# Any captured raw API responses that may include cookies/PII
+*.raw.json
+secrets/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.python-version
+
+# --- Node ---
+node_modules/
+
+# --- OS / editor ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
