@@ -14,7 +14,7 @@
 - Auth bundle (`ecomtoken` + cookie) lives in gitignored `probes/.session.env`; never commit it. `.gitignore` already excludes it.
 - `store` is read from `deliveryTimesCustomer.store_id` (412) at runtime and used for BOTH the catalog `available_in` filter and the cart POST — never hardcode `331`.
 - Every cart POST body includes `store`, `isClub:0`, `supplyAt`, `items`, `meta:null`. Omitting `supplyAt` → 504.
-- No payment, no checkout completion. Handoff opens `https://www.rami-levy.co.il/checkout` in the default browser.
+- No payment, no checkout completion. Handoff opens `https://www.rami-levy.co.il/he/dashboard/checkout` in the default browser.
 - The default LLM provider is the **`claude -p` CLI** (`ClaudeCliProvider`); the Anthropic API (`AnthropicApiProvider`) is a config swap (`config.json: "llm_provider"`). Both enforce output structurally — `--json-schema` for the CLI (verified), `output_format=<Pydantic>` for the API — and both return validated Pydantic instances. Never rely on prompt instructions for the money-adjacent steps.
 - Conventional commits: `type: description` where type ∈ `fix|feat|perf`. No scope. Under 72 chars.
 - The repo already has: `.gitignore`, `probes/01–10_*.sh` (+ `.py`), `docs/2026-07-13-design.md`. Read the design spec before starting; it is the source of truth for behavior.
@@ -47,6 +47,27 @@ rami-levy-order-agent/
 ```
 
 Each module has one responsibility; `agent.py` is the only place that knows the full loop. Tests inject a fake httpx client and a fake Anthropic client — no network in unit tests.
+
+---
+
+## Phases
+
+The 12 tasks are grouped into 4 phases. **Execute one phase at a time; stop at each phase's checkpoint** (unit tests green + a live validation + reviewer sign-off) before starting the next.
+
+| Phase | Tasks | Deliverable | Checkpoint |
+|---|---|---|---|
+| **1. Rami-Levy I/O** | T1–T5 | session, catalog search, cart build/clear/diff (no LLM) | live script reproduces probe 04 in Python |
+| **2. Resolution (LLM)** | T6–T8 | cache + provider seam (`claude -p` default) + resolver | live script resolves `ברוקולי, חלב` → ids |
+| **3. Full loop + CLI** | T9–T11 | orchestrator + interactive CLI → opens checkout | live end-to-end run (CLI-driven broccoli probe) |
+| **4. Harden** | T12 | README + gated live smoke test | README accurate, `pytest -m live` passes |
+
+---
+
+### Phase 1 — Rami-Levy I/O (Tasks 1–5)
+
+**Builds:** scaffold, httpx wrapper, session loader, catalog search, cart (build / clear / dead-id diff). **No LLM yet** — pure deterministic HTTP, mirroring what the shell probes already proved.
+
+**Checkpoint (gate before Phase 2):** `pytest` for T1–T5 is green **and** a one-off live script (run against the real APIs with `probes/.session.env`) loads the session (store=412), searches `ברוקולי`, adds one result, confirms the item + the delivery fee land, detects a bogus id as dead, and clears. Reviewer signs off before Phase 2.
 
 ---
 
@@ -619,6 +640,14 @@ git commit -m "feat: cart map with diff dead-id detection and elimination classi
 
 ---
 
+### Phase 2 — Resolution / LLM (Tasks 6–8)
+
+**Builds:** cache upsert/prune, the LLM provider seam (`ClaudeCliProvider` via `claude -p --json-schema` default; `AnthropicApiProvider` swap), and the resolver (cache hit → LLM pick from real catalog candidates). Still no cart loop — resolution only.
+
+**Checkpoint (gate before Phase 3):** `pytest` for T6–T8 is green **and** a live script resolves a small list (e.g. `ברוקולי, חלב`) end-to-end via `claude -p`, printing each phrase → chosen id + name (cache misses go through the real catalog search). Reviewer signs off.
+
+---
+
 ## Task 6: `cache.py` — upsert + prune
 
 **Files:**
@@ -962,6 +991,14 @@ git commit -m "feat: resolver glues catalog search and llm pick with threshold"
 
 ---
 
+### Phase 3 — Full loop + CLI (Tasks 9–11)
+
+**Builds:** `BypassDelivery`, the orchestrator loop (dead-id re-resolve, stall handling, empty-actions termination, cache write), and the CLI (render, prompt, open `/he/dashboard/checkout`).
+
+**Checkpoint (gate before Phase 4):** `pytest` for T9–T11 is green **and** a live end-to-end run: `rami-levy ברוקולי` builds the cart, the loop terminates, `cache.json` is written, and `/he/dashboard/checkout` opens with the item present (the API→checkout probe we already verified, now CLI-driven). Reviewer signs off.
+
+---
+
 ## Task 9: `delivery.py` — BypassDelivery (v1)
 
 **Files:**
@@ -1289,8 +1326,8 @@ def main(argv=None):
     provider = llm.make_provider(config)   # "cli" (claude -p, default) or "api"
     a = agentmod.Agent(sess, http, provider, config["cache_path"], config)
     a.run(read_list(argv))
-    webbrowser.open("https://www.rami-levy.co.il/checkout")
-    print("Opened /checkout — finalize delivery + payment in the browser.")
+    webbrowser.open("https://www.rami-levy.co.il/he/dashboard/checkout")
+    print("Opened checkout — finalize delivery + payment in the browser.")
 
 if __name__ == "__main__":
     main()
@@ -1307,6 +1344,14 @@ Expected: 3 passed.
 git add src/rami_levy/cli.py tests/test_cli.py
 git commit -m "feat: cli entry point, render, and checkout handoff"
 ```
+
+---
+
+### Phase 4 — Harden (Task 12)
+
+**Builds:** README runbook + gated live smoke test.
+
+**Checkpoint (final):** README is accurate (setup, run, switch provider), `pytest -m live` passes, and a second end-to-end run that includes an edit ("drop the broccoli") exercises the ACTIONS loop. Done.
 
 ---
 
@@ -1342,7 +1387,8 @@ hands off to /checkout. Never pays. See `docs/2026-07-13-design.md`.
 `rami-levy milk 3, eggs, bread`        # or pipe a list via stdin
 
 You'll see the cart built; describe edits in free text, or press Enter when done.
-The tool opens /checkout for you to confirm delivery slot and pay.
+The tool opens the checkout page (`/he/dashboard/checkout`) for you to confirm
+delivery slot and pay.
 
 ## Tests
 `python3 -m pytest -q`                 # unit (no network)
