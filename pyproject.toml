@@ -10,6 +10,8 @@ rami-levy = "rami_levy.cli:main"
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["live: hits the real Rami Levy API (needs probes/.session.env)"]
+addopts = "-m 'not live'"
 
 [build-system]
 requires = ["setuptools>=68"]
