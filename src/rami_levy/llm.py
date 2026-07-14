@@ -65,7 +65,10 @@ class ClaudeCliProvider(LlmProvider):
                 capture_output=True, text=True, cwd=tempfile.mkdtemp(), timeout=180,
             )
             if proc.returncode != 0:
-                raise RuntimeError(f"claude -p failed: {proc.stderr[:200]}")
+                raise RuntimeError(
+                    f"claude -p failed (rc={proc.returncode}): "
+                    f"stderr={proc.stderr[:300]!r} stdout={proc.stdout[:300]!r}"
+                )
             env = json.loads(proc.stdout)
             data = env.get("structured_output")
             if data is None:
