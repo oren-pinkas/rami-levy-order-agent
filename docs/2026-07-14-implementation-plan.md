@@ -15,7 +15,7 @@
 - `store` is read from `deliveryTimesCustomer.store_id` (412) at runtime and used for BOTH the catalog `available_in` filter and the cart POST — never hardcode `331`.
 - Every cart POST body includes `store`, `isClub:0`, `supplyAt`, `items`, `meta:null`. Omitting `supplyAt` → 504.
 - No payment, no checkout completion. Handoff opens `https://www.rami-levy.co.il/checkout` in the default browser.
-- LLM output is structurally enforced (`messages.parse` + Pydantic) at all three call points — never rely on prompt instructions for the money-adjacent steps.
+- The default LLM provider is the **`claude -p` CLI** (`ClaudeCliProvider`); the Anthropic API (`AnthropicApiProvider`) is a config swap (`config.json: "llm_provider"`). Both enforce output structurally — `--json-schema` for the CLI (verified), `output_format=<Pydantic>` for the API — and both return validated Pydantic instances. Never rely on prompt instructions for the money-adjacent steps.
 - Conventional commits: `type: description` where type ∈ `fix|feat|perf`. No scope. Under 72 chars.
 - The repo already has: `.gitignore`, `probes/01–10_*.sh` (+ `.py`), `docs/2026-07-13-design.md`. Read the design spec before starting; it is the source of truth for behavior.
 
@@ -35,13 +35,13 @@ rami-levy-order-agent/
     catalog.py                # project() + search()
     cart.py                   # Cart map, submit_and_diff(), classify(), clear()
     cache.py                  # load/save/upsert_and_prune
-    llm.py                    # Pydantic models + resolve/pick/actions (messages.parse)
+    llm.py                    # Pydantic models + LlmProvider seam (ClaudeCli default, AnthropicApi) + resolve/pick/actions
     resolver.py               # resolve_list, resolve_item (glues catalog+llm+cache)
     delivery.py               # BypassDelivery (v1)
     agent.py                  # the orchestrator loop
     cli.py                    # entry point, render, prompt, open checkout
   tests/
-    conftest.py               # FakeHttp, FakeLlm, fixtures (recorded raw items)
+    conftest.py               # FakeHttp, FakeProvider, fixtures (recorded raw items)
     test_*.py
   cache.json                  # created at runtime (gitignored? NO — cache is user data; track or ignore per Task 1)
 ```
@@ -57,7 +57,7 @@ Each module has one responsibility; `agent.py` is the only place that knows the 
 - Modify: `.gitignore` (add `cache.json`, `__pycache__/` already covered)
 
 **Interfaces:**
-- Produces: an importable package `rami_levy`, a working `pytest`, shared test fakes (`FakeHttp`, `FakeLlm`) used by all later tasks.
+- Produces: an importable package `rami_levy`, a working `pytest`, shared test fakes (`FakeHttp`, `FakeProvider`) used by all later tasks.
 
 - [ ] **Step 1: Write `pyproject.toml`**
 
@@ -87,6 +87,7 @@ where = ["src"]
 
 ```json
 {
+  "llm_provider": "cli",
   "model": "claude-opus-4-8",
   "confidence_threshold": 0.6,
   "supply_at_offset_days": 2,
@@ -94,6 +95,8 @@ where = ["src"]
   "session_env_path": "probes/.session.env"
 }
 ```
+
+`llm_provider` is `"cli"` (default, uses `claude -p` on your subscription quota) or `"api"` (Anthropic SDK). `model` is used only when `llm_provider == "api"`; the CLI backend uses whatever `claude` resolves to.
 
 - [ ] **Step 3: Write `AGENTS.md` (source of truth) and `CLAUDE.md` (pointer)**
 
@@ -153,24 +156,14 @@ class FakeHttp:
     def get(self, url, headers=None, timeout=None):
         return self._match("GET", url, None)
 
-class FakeParsed:
-    def __init__(self, parsed_output):
-        self.parsed_output = parsed_output
-
-class FakeLlm:
-    """Mimics anthropic.Anthropic().messages.parse — returns preset parsed_output."""
-    class _M:
-        def __init__(self, outer): self._o = outer
-        def parse(self, **kw): return self._o._next()
-    class _Messages:
-        def __init__(self, outer): self.m = FakeLlm._M(outer)
+class FakeProvider:
+    """Mimics LlmProvider.call — returns preset model instances in order."""
     def __init__(self, outputs):
         self._outputs = list(outputs)
-        self.requests = []
-        self.messages = FakeLlm._Messages(self)
-    def _next(self):
-        self.requests.append(True)
-        return FakeParsed(self._outputs.pop(0))
+        self.calls = []
+    def call(self, system, user_text, out_model, thinking=None):
+        self.calls.append((system, user_text, out_model))
+        return self._outputs.pop(0)
 ```
 
 - [ ] **Step 5: Install + verify pytest runs**
@@ -521,7 +514,7 @@ git commit -m "feat: catalog projection and anonymous search with avail filter"
 - Create: `src/rami_levy/cart.py`, `tests/test_cart.py`
 
 **Interfaces:**
-- Produces: `Cart(items: dict[str,str])` with `add/drop/set_qty`, `submit_and_diff(sess, http) -> set[str]` (returns dead ids), `classify(response_items) -> (user, system)`, and module fn `clear(sess, http)`.
+- Produces: `Cart(items: dict[str,str])` with `add/drop/set_qty`, `submit_and_diff(sess, http) -> set[str]` (returns dead ids AND stashes the response items on `cart.last_response_items`), `classify(response_items) -> (user, system)`, and module fn `clear(sess, http)`.
 - Consumes: `session.Session` (uses `sess.store`, `sess.supply_at`, `sess.headers`), `rami_http.post_json`.
 
 - [ ] **Step 1: Write the failing test**
@@ -581,6 +574,7 @@ URL = "https://www.rami-levy.co.il/api/v2/cart"
 @dataclass
 class Cart:
     items: dict = field(default_factory=dict)
+    last_response_items: list = field(default_factory=list)
 
     def add(self, id_, qty="1.00"):  self.items[str(id_)] = qty
     def drop(self, id_):             self.items.pop(str(id_), None)
@@ -593,7 +587,8 @@ class Cart:
     def submit_and_diff(self, sess, http=None):
         body = self._body(sess)
         data = rami_http.post_json(URL, sess.headers, body, client=http)
-        returned = {str(i["id"]) for i in (data.get("items") or [])}
+        self.last_response_items = data.get("items") or []
+        returned = {str(i["id"]) for i in self.last_response_items}
         posted = set(self.items.keys())
         return posted - returned
 
@@ -708,40 +703,40 @@ git commit -m "feat: cache load/save and upsert+prune keyed by id"
 
 ---
 
-## Task 7: `llm.py` — Pydantic models + the three calls
+## Task 7: `llm.py` — Pydantic models + provider seam + the three calls
 
 **Files:**
 - Create: `src/rami_levy/llm.py`, `tests/test_llm.py`
 
 **Interfaces:**
-- Produces: Pydantic models `Resolved`, `Unresolved`, `ResolveOut`, `PickOut`, `Action`, `ActionsOut`; and functions `resolve(list_text, cache_entries, client, model)`, `pick(phrase, qty, candidates, client, model)`, `actions(cart_snapshot, pending_snapshot, user_text, client, model)`. Each returns the validated `.parsed_output`.
-- Consumes: an Anthropic-style client with `.messages.parse(**kw)` (real `anthropic.Anthropic()` or `FakeLlm`).
+- Produces: Pydantic models (`Resolved`, `Unresolved`, `ResolveOut`, `PickOut`, `Action`, `ActionsOut`); a provider seam `LlmProvider.call(system, user_text, out_model, thinking=None) -> <out_model>`; backends `ClaudeCliProvider` (default — shells out to `claude -p --json-schema`) and `AnthropicApiProvider` (`messages.parse`); a factory `make_provider(config)`; and `resolve(list_text, cache_entries, provider)`, `pick(phrase, qty, candidates, provider)`, `actions(cart_snapshot, pending_snapshot, user_text, provider)`. No more `client`/`model` args on those three — the provider owns them.
+- Consumes: a `LlmProvider` (real or `FakeProvider`).
 
 - [ ] **Step 1: Write the failing test**
 
 `tests/test_llm.py`:
 ```python
 from rami_levy import llm
-from conftest import FakeLlm
+from conftest import FakeProvider
 
 def test_resolve_returns_parsed_model():
     out = llm.ResolveOut(resolved=[llm.Resolved(id=141214, qty="1.00")], unresolved=[])
-    client = FakeLlm([out])
-    r = llm.resolve("broccoli", [{"id": 141214, "name": "broccoli"}], client, model="claude-opus-4-8")
+    provider = FakeProvider([out])
+    r = llm.resolve("broccoli", [{"id": 141214, "name": "broccoli"}], provider)
     assert r.resolved[0].id == 141214 and r.unresolved == []
 
 def test_pick_returns_chosen_id_and_confidence():
     out = llm.PickOut(chosen_id=443167, confidence=0.9, reason="match")
-    client = FakeLlm([out])
-    r = llm.pick("broccoli", "1.00", [{"id": 443167, "name": "broccoli"}], client, model="m")
+    provider = FakeProvider([out])
+    r = llm.pick("broccoli", "1.00", [{"id": 443167, "name": "broccoli"}], provider)
     assert r.chosen_id == 443167 and r.confidence == 0.9
 
 def test_actions_returns_typed_list_including_empty():
-    client = FakeLlm([llm.ActionsOut(actions=[])])
-    r = llm.actions([], [], "looks good", client, model="m")
+    provider = FakeProvider([llm.ActionsOut(actions=[])])
+    r = llm.actions([], [], "looks good", provider)
     assert r.actions == []
-    client2 = FakeLlm([llm.ActionsOut(actions=[llm.Action(type="drop", ref=141214)])])
-    r2 = llm.actions([], [], "drop the broccoli", client2, model="m")
+    p2 = FakeProvider([llm.ActionsOut(actions=[llm.Action(type="drop", ref=141214)])])
+    r2 = llm.actions([], [], "drop the broccoli", p2)
     assert r2.actions[0].type == "drop" and r2.actions[0].ref == 141214
 ```
 
@@ -753,9 +748,11 @@ Run: `python3 -m pytest tests/test_llm.py -q`
 
 `src/rami_levy/llm.py`:
 ```python
-import json
+import json, subprocess, tempfile
 from typing import Literal
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+
+# --- Pydantic models (the schema enforced at every call point) ---
 
 class Resolved(BaseModel):
     id: int
@@ -784,33 +781,77 @@ class Action(BaseModel):
 class ActionsOut(BaseModel):
     actions: list[Action]
 
-def _parse(client, model, system, user_text, out_model, thinking=None):
-    kw = dict(model=model, max_tokens=2048,
-              system=system,
-              messages=[{"role": "user", "content": user_text}],
-              output_format=out_model)
-    if thinking:
-        kw["thinking"] = thinking
-    return client.messages.parse(**kw).parsed_output
+# --- Provider seam ---
+
+class LlmProvider:
+    def call(self, system, user_text, out_model, thinking=None):
+        raise NotImplementedError
+
+class ClaudeCliProvider(LlmProvider):
+    """Default. Shells out to `claude -p --json-schema` (verified to return
+    validated JSON). Runs from a temp cwd so no project CLAUDE.md leaks in.
+    Auth/provider is whatever `claude` resolves to — subscription quota by
+    default. `thinking` is ignored here (the CLI manages its own)."""
+    def call(self, system, user_text, out_model, thinking=None):
+        schema = json.dumps(out_model.model_json_schema())
+        prompt = user_text
+        for attempt in range(2):
+            proc = subprocess.run(
+                ["claude", "-p", "--output-format", "json",
+                 "--system-prompt", system, "--json-schema", schema, prompt],
+                capture_output=True, text=True, cwd=tempfile.mkdtemp(), timeout=180)
+            if proc.returncode != 0:
+                raise RuntimeError(f"claude -p failed: {proc.stderr[:200]}")
+            env = json.loads(proc.stdout)
+            data = env.get("structured_output")
+            if data is None:
+                data = json.loads(env["result"])
+            try:
+                return out_model.model_validate(data)
+            except ValidationError as e:
+                if attempt:
+                    raise
+                prompt = (user_text + f"\n\nPrevious output failed validation: {e}. "
+                          "Output valid JSON matching the schema only.")
+        raise RuntimeError("unreachable")
+
+class AnthropicApiProvider(LlmProvider):
+    def __init__(self, client, model):
+        self.client, self.model = client, model
+    def call(self, system, user_text, out_model, thinking=None):
+        kw = dict(model=self.model, max_tokens=2048, system=system,
+                  messages=[{"role": "user", "content": user_text}],
+                  output_format=out_model)
+        if thinking:
+            kw["thinking"] = thinking
+        return self.client.messages.parse(**kw).parsed_output
+
+def make_provider(config):
+    if config.get("llm_provider") == "api":
+        import anthropic
+        return AnthropicApiProvider(anthropic.Anthropic(), config["model"])
+    return ClaudeCliProvider()
+
+# --- The three call points ---
 
 _RESOLVE_SYS = ("You match a free-text shopping list to a product cache. For each "
   "list item, if a cached product name is clearly the same product, put its id in "
   "`resolved` (with qty, default '1.00'). Everything else goes in `unresolved`. "
   "Return only the structured object.")
 
-def resolve(list_text, cache_entries, client, model):
+def resolve(list_text, cache_entries, provider):
     user = (f"CACHE (id, name): {json.dumps(cache_entries, ensure_ascii=False)}\n\n"
             f"SHOPPING LIST:\n{list_text}")
-    return _parse(client, model, _RESOLVE_SYS, user, ResolveOut)
+    return provider.call(_RESOLVE_SYS, user, ResolveOut)
 
 _PICK_SYS = ("Pick the single product that matches the user's phrase. Choose the "
   "best `chosen_id` from the candidates and set `confidence` (0..1). If none "
   "clearly matches, set `chosen_id` null and confidence low. Return only the object.")
 
-def pick(phrase, qty, candidates, client, model):
+def pick(phrase, qty, candidates, provider):
     user = (f"PHRASE: {phrase} (qty {qty})\nCANDIDATES:\n"
             f"{json.dumps(candidates, ensure_ascii=False)}")
-    return _parse(client, model, _PICK_SYS, user, PickOut)
+    return provider.call(_PICK_SYS, user, PickOut)
 
 _ACT_SYS = ("Translate the user's free-text instruction into a list of cart "
   "actions. Types: pick (add/choose id with qty), drop (remove item by ref id), "
@@ -818,12 +859,11 @@ _ACT_SYS = ("Translate the user's free-text instruction into a list of cart "
   "an unresolved item by ref). If the instruction makes no changes, return an "
   "empty actions list. Return only the object.")
 
-def actions(cart_snapshot, pending_snapshot, user_text, client, model):
+def actions(cart_snapshot, pending_snapshot, user_text, provider):
     user = (f"CART:\n{json.dumps(cart_snapshot, ensure_ascii=False)}\n"
             f"PENDING:\n{json.dumps(pending_snapshot, ensure_ascii=False)}\n"
             f"USER:\n{user_text}")
-    return _parse(client, model, _ACT_SYS, user, ActionsOut,
-                  thinking={"type": "adaptive"})
+    return provider.call(_ACT_SYS, user, ActionsOut, thinking={"type": "adaptive"})
 ```
 
 - [ ] **Step 4: Run — expect PASS**
@@ -846,7 +886,7 @@ git commit -m "feat: pydantic models and the three schema-constrained llm calls"
 - Create: `src/rami_levy/resolver.py`, `tests/test_resolver.py`
 
 **Interfaces:**
-- Produces: `resolve_list(list_text, cache_entries, client, model)` → delegates to `llm.resolve`. And `resolve_item(phrase, qty, store, http, client, model, threshold) -> dict` returning `{"chosen_id": int|None, "candidates": list}` (top-3 when low confidence / no match).
+- Produces: `resolve_list(list_text, cache_entries, provider)` → delegates to `llm.resolve`. And `resolve_item(phrase, qty, store, http, provider, threshold=0.6) -> dict` returning `{"chosen_id": int|None, "candidates": list}` (top-3 when low confidence / no match).
 - Consumes: `catalog.search`, `llm.pick`.
 
 - [ ] **Step 1: Write the failing test**
@@ -854,11 +894,11 @@ git commit -m "feat: pydantic models and the three schema-constrained llm calls"
 `tests/test_resolver.py`:
 ```python
 from rami_levy import resolver
-from conftest import FakeLlm, FakeHttp, FakeResp
+from conftest import FakeProvider, FakeHttp, FakeResp
 
 def test_resolve_list_delegates_to_llm():
     out = resolver.llm.ResolveOut(resolved=[], unresolved=[resolver.llm.Unresolved(phrase="x")])
-    r = resolver.resolve_list("x", [], FakeLlm([out]), model="m")
+    r = resolver.resolve_list("x", [], FakeProvider([out]))
     assert r.unresolved[0].phrase == "x"
 
 def test_resolve_item_confident_returns_chosen_id():
@@ -874,7 +914,7 @@ def test_resolve_item_confident_returns_chosen_id():
          "department": {"name": "d"}, "group": {"name": "g"}, "subGroup": {"name": "s"},
          "available_in": ["412"], "gs": {}}]})
     pick = resolver.llm.PickOut(chosen_id=2, confidence=0.9, reason="ok")
-    r = resolver.resolve_item("phrase", "1.00", "412", fake_http, FakeLlm([pick]), "m", threshold=0.6)
+    r = resolver.resolve_item("phrase", "1.00", "412", fake_http, FakeProvider([pick]), threshold=0.6)
     assert r["chosen_id"] == 2 and r["candidates"] == []
 
 def test_resolve_item_low_confidence_keeps_top3_candidates():
@@ -883,7 +923,7 @@ def test_resolve_item_low_confidence_keeps_top3_candidates():
         "available_in": ["412"], "gs": {}} for i in (1, 2, 3)]}
     fake_http = FakeHttp({"/api/catalog": FakeResp(200, cands_raw)})
     pick = resolver.llm.PickOut(chosen_id=None, confidence=0.2, reason="unsure")
-    r = resolver.resolve_item("p", "1.00", "412", fake_http, FakeLlm([pick]), "m", threshold=0.6)
+    r = resolver.resolve_item("p", "1.00", "412", fake_http, FakeProvider([pick]), threshold=0.6)
     assert r["chosen_id"] is None and len(r["candidates"]) == 3
 ```
 
@@ -897,12 +937,12 @@ Run: `python3 -m pytest tests/test_resolver.py -q`
 ```python
 from . import catalog, llm
 
-def resolve_list(list_text, cache_entries, client, model):
-    return llm.resolve(list_text, cache_entries, client, model)
+def resolve_list(list_text, cache_entries, provider):
+    return llm.resolve(list_text, cache_entries, provider)
 
-def resolve_item(phrase, qty, store, http, client, model, threshold=0.6):
+def resolve_item(phrase, qty, store, http, provider, threshold=0.6):
     cands = catalog.search(phrase, store, http=http)
-    pick = llm.pick(phrase, qty, cands, client, model)
+    pick = llm.pick(phrase, qty, cands, provider)
     if pick.chosen_id is not None and pick.confidence >= threshold:
         return {"chosen_id": pick.chosen_id, "candidates": []}
     return {"chosen_id": None, "candidates": cands[:3]}
@@ -980,8 +1020,8 @@ git commit -m "feat: bypass delivery module for v1"
 - Create: `src/rami_levy/agent.py`, `tests/test_agent.py`
 
 **Interfaces:**
-- Produces: `Agent(sess, http, client, cache_path, config)` with `.run(list_text, input_fn=input, render=print)` → `(cart, dead_ids)`. `input_fn` and `render` are injectable for testing.
-- Consumes: `cart.Cart`, `cart.clear`, `resolver.resolve_list`, `resolver.resolve_item`, `cache.load/save/upsert_and_prune`, `llm.actions`, and `Session`.
+- Produces: `Agent(sess, http, provider, cache_path, config)` with `.run(list_text, input_fn=input, render=print)` → `(cart, dead_ids)`. `input_fn` and `render` are injectable for testing.
+- Consumes: `cart.Cart`, `cart.clear`, `resolver.resolve_list`, `resolver.resolve_item`, `cache.load/save/upsert_and_prune`, `llm.actions`, and `Session`. `provider` is an `LlmProvider`; `config` is used only for `confidence_threshold` (the model lives inside the provider).
 
 The loop (deterministic; LLM only at RESOLVE / PICK / ACTIONS):
 ```
@@ -1009,7 +1049,7 @@ cache.save(upsert_and_prune(cart, dead))
 ```python
 import json
 from rami_levy import agent, llm
-from conftest import FakeHttp, FakeResp
+from conftest import FakeHttp, FakeResp, FakeProvider
 
 class Sess:
     store, supply_at, headers = "412", "2026-07-16T00:00:00.000Z", {}
@@ -1019,58 +1059,54 @@ def _cart_resp(ids):
 
 def test_run_terminates_on_empty_actions_and_writes_cache(tmp_path):
     cache_path = str(tmp_path / "c.json")
-    # cart endpoint: clear → [fee]; submit {141214} → [141214, fee]; re-submit → same
     fake = FakeHttp({"/api/v2/cart": FakeResp(200, _cart_resp([141214, 164854]))})
-    # LLM sequence: RESOLVE (resolved 141214), then ACTIONS (empty → terminate)
-    client = FakeLlm([
+    provider = FakeProvider([
         llm.ResolveOut(resolved=[llm.Resolved(id=141214, qty="1.00")], unresolved=[]),
         llm.ActionsOut(actions=[]),
     ])
-    a = agent.Agent(Sess(), fake, client, cache_path, {"model": "m", "confidence_threshold": 0.6})
-    rendered = []
-    a.run("broccoli", input_fn=lambda: "looks good", render=lambda *x: rendered.append(x))
-    saved = json.load(open(cache_path))
-    assert saved == [{"id": 141214, "name": "n141214"}]
+    a = agent.Agent(Sess(), fake, provider, cache_path, {"confidence_threshold": 0.6})
+    a.run("broccoli", input_fn=lambda: "looks good", render=lambda *x: None)
+    assert json.load(open(cache_path)) == [{"id": 141214, "name": "n141214"}]
 
 def test_run_re_resolves_dead_id_then_terminates(tmp_path):
     cache_path = str(tmp_path / "c.json")
     json.dump([{"id": 99999999, "name": "dead product"}], open(cache_path, "w"))
-    # first submit drops 99999999 (dead), keeps 141214; second submit keeps 141214
-    seq = iter([_cart_resp([141214, 164854]), _cart_resp([141214, 164854])])
+    # cart POSTs in order: clear → iter1 submit (99999999 dropped) → iter2 submit (141214 lands)
+    seq = iter([_cart_resp([164854]), _cart_resp([164854]), _cart_resp([141214, 164854])])
     fake = FakeHttp({"/api/v2/cart": lambda body: FakeResp(200, next(seq))})
-    # RESOLVE → resolved 99999999 (from cache, but it's dead); then resolve_item SEARCH+PICK → 141214; then ACTIONS empty
-    client = FakeLlm([
-        llm.ResolveOut(resolved=[llm.Resolved(id=99999999, qty="1.00")], unresolved=[]),
-        llm.PickOut(chosen_id=141214, confidence=0.9, reason="replacement"),
-        llm.ActionsOut(actions=[]),
-    ])
-    a = agent.Agent(Sess(), fake, client, cache_path, {"model": "m", "confidence_threshold": 0.6})
-    # catalog route for the re-resolve search
     fake._routes["/api/catalog"] = FakeResp(200, {"data": [
         {"id": 141214, "name": "n141214", "price": {"price": 1}, "prop": {"by_kilo": 0},
          "department": {"name": "d"}, "group": {"name": "g"}, "subGroup": {"name": "s"},
          "available_in": ["412"], "gs": {}}]})
+    # call order: RESOLVE, iter1 ACTIONS (stall), iter2 PICK, iter2 ACTIONS (terminate)
+    provider = FakeProvider([
+        llm.ResolveOut(resolved=[llm.Resolved(id=99999999, qty="1.00")], unresolved=[]),
+        llm.ActionsOut(actions=[]),
+        llm.PickOut(chosen_id=141214, confidence=0.9, reason="replacement"),
+        llm.ActionsOut(actions=[]),
+    ])
+    a = agent.Agent(Sess(), fake, provider, cache_path, {"confidence_threshold": 0.6})
     a.run("dead product", input_fn=lambda: "ok", render=lambda *x: None)
-    saved = json.load(open(cache_path))
-    ids = {e["id"] for e in saved}
+    ids = {e["id"] for e in json.load(open(cache_path))}
     assert 141214 in ids and 99999999 not in ids     # dead pruned, replacement upserted
 
 def test_run_stall_keeps_looping_then_terminates(tmp_path):
     cache_path = str(tmp_path / "c.json")
     fake = FakeHttp({"/api/v2/cart": FakeResp(200, _cart_resp([164854]))})
-    pending_item = {"phrase": "milk", "qty": "1.00", "candidates": [{"id": 7, "name": "milk"}]}
-    # Two ACTIONS calls: first [] with pending present (stall), second [] with pending resolved
-    client = FakeLlm([
-        llm.ActionsOut(actions=[]),                       # stall — pending remains
-        llm.ActionsOut(actions=[llm.Action(type="skip")]),# user skips the pending
-        llm.ActionsOut(actions=[]),                       # terminate
+    # iter1 [] with pending present (stall → continue); iter2 skip removes pending; iter3 [] terminate
+    provider = FakeProvider([
+        llm.ActionsOut(actions=[]),
+        llm.ActionsOut(actions=[llm.Action(type="skip")]),
+        llm.ActionsOut(actions=[]),
     ])
-    a = agent.Agent(Sess(), fake, client, cache_path, {"model": "m", "confidence_threshold": 0.6})
-    a._force_pending = [pending_item]   # test hook: start with a pending item, skip RESOLVE
+    a = agent.Agent(Sess(), fake, provider, cache_path, {"confidence_threshold": 0.6})
+    a._force_pending = [{"phrase": "milk", "qty": "1.00",
+                         "candidates": [{"id": 7, "name": "milk"}]}]
     a.run("x", input_fn=lambda: "skip", render=lambda *x: None)
+    assert json.load(open(cache_path)) == []          # nothing landed, cache unchanged
 ```
 
-Note: the test uses a `_force_pending` hook so the stall path can be exercised without a full RESOLVE. Implement the hook as an optional attribute the loop checks before step 1.
+`_force_pending` is a test hook: when set, the loop skips RESOLVE and starts with those pending items (used to exercise the stall path without a full RESOLVE).
 
 - [ ] **Step 2: Run — expect FAIL**
 
@@ -1083,19 +1119,17 @@ Run: `python3 -m pytest tests/test_agent.py -q`
 from . import cart as cartmod, resolver, cache, llm
 
 class Agent:
-    def __init__(self, sess, http, client, cache_path, config):
-        self.sess, self.http, self.client = sess, http, client
+    def __init__(self, sess, http, provider, cache_path, config):
+        self.sess, self.http, self.provider = sess, http, provider
         self.cache_path, self.config = cache_path, config
         self._force_pending = None     # test hook
 
-    def _resolve_pending(self, pending, dead):
-        # SEARCH + PICK for any pending item without a chosen id
+    def _resolve_pending(self, pending):
+        # SEARCH + PICK for any pending item without a chosen id and without candidates
         for item in pending:
             if item.get("chosen_id") is None and item.get("candidates") is None:
-                store = self.sess.store
                 r = resolver.resolve_item(item["phrase"], item.get("qty", "1.00"),
-                                          store, self.http, self.client,
-                                          self.config["model"],
+                                          self.sess.store, self.http, self.provider,
                                           self.config["confidence_threshold"])
                 if r["chosen_id"] is not None:
                     item["chosen_id"] = r["chosen_id"]
@@ -1108,59 +1142,48 @@ class Agent:
         cartmod.clear(self.sess, http=self.http)
 
         if self._force_pending is not None:
-            pending = [dict(p, chosen_id=None) if "candidates" not in p else p
-                       for p in self._force_pending]
+            pending = [dict(p) for p in self._force_pending]
         else:
-            r = resolver.resolve_list(list_text, cache_entries, self.client, self.config["model"])
+            r = resolver.resolve_list(list_text, cache_entries, self.provider)
             for x in r.resolved:
                 c.add(x.id, x.qty)
             pending = [{"phrase": u.phrase, "qty": u.qty} for u in r.unresolved]
 
         dead = set()
         for _ in range(max_iterations):
-            # bring in dead-id re-resolve entries
-            for d in list(dead):
-                name = next((e["name"] for e in cache_entries if e["id"] == d), str(d))
-                if not any(p.get("seed_dead") == d for p in pending):
-                    pending.append({"phrase": name, "qty": "1.00", "seed_dead": d})
-            self._resolve_pending(pending, dead)
-            # apply confident picks to the cart
+            self._resolve_pending(pending)
             for item in pending:
                 if item.get("chosen_id") is not None:
                     c.add(item["chosen_id"], item.get("qty", "1.00"))
             dead |= c.submit_and_diff(self.sess, http=self.http)
-
-            user_items, system_items = c.classify(
-                self._last_cart_items() or [])
+            for d in list(dead):                      # drop dead ids + seed re-resolve once
+                c.drop(d)
+                if not any(p.get("seed_dead") == d for p in pending):
+                    name = next((e["name"] for e in cache_entries if e["id"] == d), str(d))
+                    pending.append({"phrase": name, "qty": "1.00", "seed_dead": d})
+            user_items, system_items = c.classify(c.last_response_items)
             render(user_items, system_items, pending)
-
-            acts = llm.actions(self._snapshot(c, user_items), pending,
-                               input_fn(), self.client, self.config["model"]).actions
+            acts = llm.actions(self._snapshot(user_items), pending,
+                               input_fn(), self.provider).actions
             if not acts:
-                if not any(self._pending_unresolved(pending)):
-                    break                      # clean termination
-                render([], [], pending)         # stall re-prompt marker
+                if not any(p.get("chosen_id") is None for p in pending):
+                    break                             # clean termination
+                render([], [], pending)               # stall: re-prompt
                 continue
             self._apply(c, pending, acts)
         else:
             render(["(max iterations reached)"], [], pending)
 
-        landed = [{"id": u["id"], "name": u["name"]} for u in (self._last_cart_items() or [])
-                  if str(u["id"]) in c.items]
-        new_cache = cache.upsert_and_prune(cache_entries, landed, dead)
-        cache.save(self.cache_path, new_cache)
+        landed = [{"id": u["id"], "name": u["name"]}
+                  for u in c.last_response_items if str(u["id"]) in c.items]
+        cache.save(self.cache_path,
+                   cache.upsert_and_prune(cache_entries, landed, dead))
         return c, dead
 
-    # --- helpers ---
-    _last = None
-    def _last_cart_items(self):
-        return self._last
-    def _snapshot(self, c, user_items):
-        return [{"id": u["id"], "name": u["name"], "qty": u["quantity"]} for u in user_items]
     @staticmethod
-    def _pending_unresolved(pending):
-        # unresolved = has no chosen_id
-        return [p for p in pending if p.get("chosen_id") is None]
+    def _snapshot(user_items):
+        return [{"id": u["id"], "name": u["name"], "qty": u["quantity"]} for u in user_items]
+
     def _apply(self, c, pending, acts):
         for a in acts:
             if a.type == "pick" and a.id is not None:
@@ -1172,15 +1195,8 @@ class Agent:
             elif a.type == "search":
                 pending.append({"phrase": a.query, "qty": a.qty or "1.00"})
             elif a.type == "skip":
-                # drop the first pending item matching ref/phrase
                 pending[:] = [p for p in pending if p.get("chosen_id") != a.ref]
 ```
-
-**Important wiring note for the implementer:** `submit_and_diff` currently returns only the dead-id set, but `classify` and the cache write need the response items. The cleanest fix is to have `Cart` remember its last response. Add to `cart.py` `Cart`:
-```python
-    last_response_items: list = field(default_factory=list)
-```
-and in `submit_and_diff`, before returning, set `self.last_response_items = data.get("items") or []`. Then in `agent.py` use `c.last_response_items` directly instead of the `_last`/`_last_cart_items` shim — replace every `self._last_cart_items()` call with `c.last_response_items` and delete the `_last`/`_last_cart_items` helpers. Make this edit as part of Step 3 (it is required for the tests to pass).
 
 - [ ] **Step 4: Run — expect PASS**
 
@@ -1238,8 +1254,8 @@ Run: `python3 -m pytest tests/test_cli.py -q`
 
 `src/rami_levy/cli.py`:
 ```python
-import sys, json, webbrowser, anthropic
-from . import session, agent as agentmod
+import sys, json, webbrowser
+from . import session, agent as agentmod, llm
 from .rami_http import RamiHttpError
 
 def read_list(argv):
@@ -1270,8 +1286,8 @@ def main(argv=None):
     http = httpx.Client()
     sess = session.Session.from_env(config["session_env_path"], http=http,
                                     supply_at_offset_days=config["supply_at_offset_days"])
-    client = anthropic.Anthropic()
-    a = agentmod.Agent(sess, http, client, config["cache_path"], config)
+    provider = llm.make_provider(config)   # "cli" (claude -p, default) or "api"
+    a = agentmod.Agent(sess, http, provider, config["cache_path"], config)
     a.run(read_list(argv))
     webbrowser.open("https://www.rami-levy.co.il/checkout")
     print("Opened /checkout — finalize delivery + payment in the browser.")
@@ -1313,7 +1329,9 @@ hands off to /checkout. Never pays. See `docs/2026-07-13-design.md`.
 
 ## Setup
 1. `python3 -m pip install -e .`
-2. `export ANTHROPIC_API_KEY=...` (or `ant auth login`).
+2. LLM provider: default is `claude -p` (uses your Claude subscription quota —
+   no API key needed). To use the Anthropic API instead, set `config.json`
+   `"llm_provider": "api"` and `export ANTHROPIC_API_KEY=...` (or `ant auth login`).
 3. Log into rami-levy.co.il in Chrome, add any item to the cart, then in
    DevTools → Network find the `POST /api/v2/cart` request, right-click →
    Copy → Copy as cURL. Save it to `probes/.cart_curl.txt` and run
@@ -1379,6 +1397,6 @@ Run: `rami-levy ברוקולי, חלב` (or via stdin). Confirm the cart builds,
 
 ## Self-Review (run before handing off)
 
-1. **Spec coverage:** catalog ✓ (T4), cart contract ✓ (T5), auth/session ✓ (T3), cache ✓ (T6), orchestrator ✓ (T10), llm provider ✓ (T7), delivery bypass ✓ (T9), resolver ✓ (T8), cli/handoff ✓ (T11), clear-by-default ✓ (T10), dead-id diff ✓ (T5), store-from-customer ✓ (T3). Runbook ✓ (T12).
+1. **Spec coverage:** catalog ✓ (T4), cart contract ✓ (T5), auth/session ✓ (T3), cache ✓ (T6), orchestrator ✓ (T10), llm provider + `claude -p` default ✓ (T7), delivery bypass ✓ (T9), resolver ✓ (T8), cli/handoff ✓ (T11), clear-by-default ✓ (T10), dead-id diff ✓ (T5), store-from-customer ✓ (T3). Runbook ✓ (T12).
 2. **Placeholder scan:** none — every step has code or an exact command.
-3. **Type consistency:** `submit_and_diff` returns `set[str]`; `classify` returns `(user, system)` lists; `resolve_item` returns `{"chosen_id","candidates"}`; `Action.ref` is `int|None`. The Task 10 "wiring note" folds `last_response_items` into `Cart` — apply it in T10 Step 3 before running.
+3. **Type consistency:** the seam is `LlmProvider.call(system, user_text, out_model, thinking=None)`. `submit_and_diff` returns `set[str]` and populates `cart.last_response_items`; `classify(response_items)` returns `(user, system)`; `resolve_item` returns `{"chosen_id","candidates"}`; `Action.ref` is `int|None`. `Agent(sess, http, provider, cache_path, config)` — no `client`/`model` args (the model lives inside the provider); `make_provider(config)` picks `ClaudeCliProvider` (default) or `AnthropicApiProvider`.
