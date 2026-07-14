@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import tempfile
 from typing import Literal
@@ -83,6 +84,59 @@ class ClaudeCliProvider(LlmProvider):
         raise RuntimeError("unreachable")
 
 
+def _extract_json(text):
+    """Pull a JSON object out of model output that may have prose/fences
+    (cursor-agent has no schema enforcement)."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text)
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0)) if m else json.loads(text)
+
+
+class CursorCliProvider(LlmProvider):
+    """Shells out to `cursor-agent -p --mode ask --output-format json --trust`
+    (verified). cursor-agent has no --json-schema, so the schema is put in the
+    prompt and the `result` is parsed + Pydantic-validated, retrying once on
+    failure. Runs from a temp cwd with --trust to avoid workspace/consent
+    prompts. Auth is whatever `cursor-agent` resolves to (Cursor login)."""
+
+    def __init__(self, model=None):
+        self.model = model
+
+    def call(self, system, user_text, out_model, thinking=None):
+        schema = json.dumps(out_model.model_json_schema())
+        prompt = (f"{system}\n\n---\n\nRespond with ONLY a JSON object matching this "
+                  f"JSON schema (no prose, no markdown fences):\n{schema}\n\n---\n\n"
+                  f"{user_text}")
+        cmd = ["cursor-agent", "-p", "--mode", "ask", "--output-format", "json", "--trust"]
+        if self.model:
+            cmd += ["--model", self.model]
+        for attempt in range(2):
+            proc = subprocess.run(cmd + [prompt], capture_output=True, text=True,
+                                  cwd=tempfile.mkdtemp(), timeout=240)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"cursor-agent failed (rc={proc.returncode}): "
+                    f"stderr={proc.stderr[:300]!r} stdout={proc.stdout[:300]!r}")
+            env = json.loads(proc.stdout)
+            if env.get("is_error"):
+                raise RuntimeError(f"cursor-agent error: {env.get('result', '')[:300]!r}")
+            try:
+                data = json.loads(env["result"])
+            except Exception:
+                data = _extract_json(env["result"])
+            try:
+                return out_model.model_validate(data)
+            except ValidationError as e:
+                if attempt:
+                    raise
+                prompt = (f"{user_text}\n\nPrevious output failed validation: {e}. "
+                          "Output valid JSON matching the schema only.")
+        raise RuntimeError("unreachable")
+
+
 class AnthropicApiProvider(LlmProvider):
     def __init__(self, client, model):
         self.client, self.model = client, model
@@ -97,10 +151,15 @@ class AnthropicApiProvider(LlmProvider):
 
 
 def make_provider(config):
-    if config.get("llm_provider") == "api":
+    kind = config.get("llm_provider", "cursor")
+    if kind == "api":
         import anthropic
         return AnthropicApiProvider(anthropic.Anthropic(), config["model"])
-    return ClaudeCliProvider()
+    if kind == "cli":
+        return ClaudeCliProvider()
+    if kind == "cursor":
+        return CursorCliProvider(config.get("cursor_model"))
+    raise ValueError(f"unknown llm_provider: {kind!r}")
 
 
 # --- The three call points ---

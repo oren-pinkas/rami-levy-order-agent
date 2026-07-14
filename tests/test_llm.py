@@ -23,3 +23,14 @@ def test_actions_returns_typed_list_including_empty():
     p2 = FakeProvider([llm.ActionsOut(actions=[llm.Action(type="drop", ref=141214)])])
     r2 = llm.actions([], [], "drop the broccoli", p2)
     assert r2.actions[0].type == "drop" and r2.actions[0].ref == 141214
+
+
+def test_make_provider_routes_by_config():
+    assert isinstance(llm.make_provider({"llm_provider": "cursor"}), llm.CursorCliProvider)
+    assert isinstance(llm.make_provider({"llm_provider": "cli"}), llm.ClaudeCliProvider)
+    assert isinstance(llm.make_provider({"llm_provider": "cursor", "cursor_model": "gpt-5"}).model, str)
+
+
+def test_extract_json_strips_fences_and_finds_object():
+    assert llm._extract_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert llm._extract_json('Here you go: {"a": 1, "b": 2} done') == {"a": 1, "b": 2}

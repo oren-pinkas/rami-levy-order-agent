@@ -1,5 +1,6 @@
 {
-  "llm_provider": "cli",
+  "llm_provider": "cursor",
+  "cursor_model": null,
   "model": "claude-opus-4-8",
   "confidence_threshold": 0.6,
   "supply_at_offset_days": 2,
