@@ -1,0 +1,8 @@
+{
+  "llm_provider": "cli",
+  "model": "claude-opus-4-8",
+  "confidence_threshold": 0.6,
+  "supply_at_offset_days": 2,
+  "cache_path": "cache.json",
+  "session_env_path": "probes/.session.env"
+}
