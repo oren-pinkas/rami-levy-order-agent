@@ -21,6 +21,7 @@ build/
 
 # --- runtime state ---
 cache.json
+.rami-levy-state.json
 
 # --- Node ---
 node_modules/

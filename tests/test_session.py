@@ -36,3 +36,13 @@ def test_from_env_fetches_store_from_customer_state(tmp_path):
     s = session.Session.from_env(str(p), http=fake)
     assert s.uid == 919291 and s.store == "412"
     assert s.headers["ecomtoken"] == tok
+
+
+def test_from_env_falls_back_to_user_store_when_dtc_null(tmp_path):
+    p = tmp_path / "s.env"
+    tok = _jwt({"id": 919291, "exp": 1789146862})
+    p.write_text(f"export RL_ECOMTOKEN='{tok}'\nexport RL_COOKIE='C'\n")
+    cust = {"deliveryTimesCustomer": None, "user": {"store_id": 412}}
+    fake = FakeHttp({"clubs/customer/919291": FakeResp(200, cust)})
+    s = session.Session.from_env(str(p), http=fake)
+    assert s.store == "412"

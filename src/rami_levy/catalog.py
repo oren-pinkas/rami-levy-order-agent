@@ -22,7 +22,7 @@ def project(raw, store):
     }
 
 
-def search(phrase, store, http=None):
+def search(phrase, store, http=None, limit=None):
     body = {"q": phrase, "aggs": 0, "store": str(store)}
     data = rami_http.post_json(URL, {"user-agent": "rami-levy-agent"}, body, client=http)
     out = []
@@ -30,4 +30,6 @@ def search(phrase, store, http=None):
         p = project(raw, str(store))
         if p is not None:
             out.append(p)
+            if limit is not None and len(out) >= limit:
+                break
     return out

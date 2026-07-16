@@ -60,6 +60,22 @@ class Session:
         headers = build_headers(env)
         uid = decode_uid(env["RL_ECOMTOKEN"])
         cust = fetch_customer_state(uid, headers, http)
-        store = str(cust["deliveryTimesCustomer"]["store_id"])
+        store = resolve_store(cust)
         return cls(env["RL_ECOMTOKEN"], env["RL_COOKIE"], uid, store,
                    _supply_at(supply_at_offset_days), headers)
+
+
+def resolve_store(cust):
+    """Prefer deliveryTimesCustomer.store_id; fall back to user.store_id.
+
+    deliveryTimesCustomer is null when no delivery slot is currently selected
+    (e.g. after checkout / cleared slot) — auth still works, store lives on user.
+    """
+    dtc = cust.get("deliveryTimesCustomer") or {}
+    store = dtc.get("store_id")
+    if store is None:
+        store = (cust.get("user") or {}).get("store_id")
+    if store is None:
+        raise RuntimeError(
+            "no store_id on customer (deliveryTimesCustomer and user both empty)")
+    return str(store)
