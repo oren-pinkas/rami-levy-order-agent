@@ -195,10 +195,20 @@ def cmd_cart_clear(args):
     st = state.load()
     http = httpx.Client()
     sess = _session_from_state(st)
-    cartmod.clear(sess, http=http)
+    data = cartmod.clear(sess, http=http)
     c = cartmod.Cart()
+    # Mirror stays empty; stash real POST response so we don't lie about clear.
+    # With empty posted map, classify() puts every returned line under system
+    # (delivery fee + any uncleared leftovers).
+    c.last_response_items = data.get("items") or []
     _write_cart_to_state(st, c, set())
-    _emit(_cart_snapshot(st, dead=[]))
+    out = _cart_snapshot(st, dead=[])
+    out["remaining"] = [
+        {"id": i["id"], "name": i.get("name"), "price": i.get("price"),
+         "qty": i.get("quantity")}
+        for i in c.last_response_items
+    ]
+    _emit(out)
 
 
 def cmd_open_checkout(args):

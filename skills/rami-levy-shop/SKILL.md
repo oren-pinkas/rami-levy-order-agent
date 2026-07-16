@@ -46,11 +46,20 @@ Continue to the loop.
 
 ## Before cart building — warn the user
 
-**Before** the first `cart-add` / `cart-clear` / any cart mutation, warn the user and wait for acknowledgment:
+**Before** the first `cart-clear` / `cart-add` / any cart mutation, warn the user and wait for acknowledgment.
 
-> Close any open Rami Levy tabs in the browser. Leave them closed until checkout. The site and this agent both write the full cart — if both are open, they race and undo each other.
+The agent API can clear the **server** cart, but the site also keeps cart state in the browser (`localStorage`). If that is dirty, opening checkout can merge old leftovers back onto the server. Do **not** try to automate emptying the browser cart — ask the user to do it.
 
-Do not start building the cart until they confirm tabs are closed (or that none were open). Only open the browser at handoff via `open-checkout`.
+Required warning (adapt wording, keep the steps):
+
+> In the Chrome profile where you are logged into Rami Levy:
+> 1. Open https://www.rami-levy.co.il/he/online/market
+> 2. Empty the cart: click **רוקן סל**, then confirm **כן, מחיקת הסל**
+> 3. Close all Rami Levy tabs. Leave them closed until I open checkout.
+>
+> Next I will rebuild the cart via API from this list. If you skip the UI empty, old items can reappear at checkout.
+
+Do not start building the cart until they confirm they emptied the cart in their authenticated browser **and** closed the tabs. Only open the browser at handoff via `open-checkout`.
 
 ## Commands
 
@@ -62,7 +71,7 @@ Do not start building the cart until they confirm tabs are closed (or that none 
 | `cart-add <id> [qty]` | Add/update in local mirror, POST full cart, report `dead_ids`. |
 | `cart-drop <id>` | Drop from mirror, POST, report dead. |
 | `cart-show` | Local mirror + last user/system lines. |
-| `cart-clear` | Empty remote cart + local mirror. |
+| `cart-clear` | DELETE `www-api.../site/cart/delete` (needs `RL_AUTH` Bearer), then POST `items:{}` and emit `remaining` from that response. |
 | `cache-save [--path PATH]` | Upsert landed user items into preference cache; prune dead ids. |
 | `open-checkout` | Open `/he/dashboard/checkout` in browser. |
 
@@ -70,13 +79,14 @@ Optional: `session --env PATH --cache PATH`, `search --store ID` (override).
 
 ## Loop
 
-1. **Session gate** (above) — then `session` (resets cart mirror).
-2. **Browser warning** (above) — wait for user ack before any cart mutation.
-3. `cache-load` — match list phrases against `entries` by name when confident.
-4. For each unmatched phrase: `search <phrase>` → pick best `id` from `results` (you pick; no subprocess LLM).
-5. `cart-add <id> [qty]` for each pick. If `dead_ids` non-empty, re-search and try another id.
-6. Show the user the cart (`cart-show`); apply edits via add/drop.
-7. When user is happy: `cache-save`, then `open-checkout`. Stop. User finalizes delivery + payment in the browser.
+1. **Session gate** (above) — then `session` (resets local cart mirror only; does **not** clear remote).
+2. **Browser empty + close warning** (above) — wait for user ack (UI empty cart done, tabs closed) before any cart mutation.
+3. **Always** `cart-clear` — empty remote cart + local mirror (belt-and-suspenders after the user’s UI clear). Do not skip.
+4. `cache-load` — match list phrases against `entries` by name when confident.
+5. For each unmatched phrase: `search <phrase>` → pick best `id` from `results` (you pick; no subprocess LLM).
+6. `cart-add <id> [qty]` for each pick. If `dead_ids` non-empty, re-search and try another id.
+7. Show the user the cart (`cart-show`); apply edits via add/drop.
+8. When user is happy: `cache-save`, then `open-checkout`. Stop. User finalizes delivery + payment in the browser.
 
 ## Safety
 

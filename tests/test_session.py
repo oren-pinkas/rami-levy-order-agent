@@ -25,6 +25,13 @@ def test_build_headers_has_ecomtoken_and_cookie():
     h = session.build_headers({"RL_ECOMTOKEN": "T", "RL_COOKIE": "C"})
     assert h["ecomtoken"] == "T" and h["cookie"] == "C"
     assert h["content-type"].startswith("application/json")
+    assert "authorization" not in h
+
+
+def test_build_headers_adds_bearer_from_rl_auth():
+    h = session.build_headers(
+        {"RL_ECOMTOKEN": "T", "RL_COOKIE": "C", "RL_AUTH": "tok.tok.tok"})
+    assert h["authorization"] == "Bearer tok.tok.tok"
 
 
 def test_from_env_fetches_store_from_customer_state(tmp_path):

@@ -23,7 +23,7 @@ def decode_uid(ecomtoken):
 
 
 def build_headers(env):
-    return {
+    h = {
         "ecomtoken": env["RL_ECOMTOKEN"],
         "cookie": env["RL_COOKIE"],
         "accept": "application/json, text/plain, */*",
@@ -33,6 +33,11 @@ def build_headers(env):
         "referer": "https://www.rami-levy.co.il/",
         "user-agent": UA,
     }
+    # www-api cart/delete requires Authorization: Bearer (RL_AUTH), separate from ecomtoken.
+    auth = (env.get("RL_AUTH") or "").strip()
+    if auth:
+        h["authorization"] = auth if auth.lower().startswith("bearer ") else f"Bearer {auth}"
+    return h
 
 
 def fetch_customer_state(uid, headers, http):

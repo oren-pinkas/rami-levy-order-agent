@@ -34,6 +34,9 @@ class FakeHttp:
     def get(self, url, headers=None, timeout=None):
         return self._match("GET", url, None)
 
+    def delete(self, url, headers=None, timeout=None):
+        return self._match("DELETE", url, None)
+
 
 class FakeProvider:
     """Mimics LlmProvider.call — returns preset model instances in order."""

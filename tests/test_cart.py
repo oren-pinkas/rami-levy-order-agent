@@ -3,7 +3,10 @@ from conftest import FakeHttp, FakeResp
 
 
 class Sess:
-    store, supply_at, headers = "412", "2026-07-16T00:00:00.000Z", {"h": "1"}
+    store, supply_at, headers = (
+        "412", "2026-07-16T00:00:00.000Z",
+        {"h": "1", "authorization": "Bearer t"},
+    )
 
 
 def test_add_drop_set_qty_mutate_map():
@@ -36,10 +39,24 @@ def test_classify_separates_user_and_system_by_elimination():
     assert [s["id"] for s in system] == [164854]
 
 
-def test_clear_posts_empty_map():
-    fake = FakeHttp({"/api/v2/cart": FakeResp(200, _resp([(164854, 1)]))})
+def test_clear_deletes_then_posts_empty_map():
+    fake = FakeHttp({
+        "cart/delete": FakeResp(200, {}),
+        "/api/v2/cart": FakeResp(200, _resp([(164854, 1)])),
+    })
     cart.clear(Sess(), http=fake)
-    assert fake.calls[0][2]["items"] == {}
+    assert fake.calls[0][0] == "DELETE" and "cart/delete" in fake.calls[0][1]
+    assert fake.calls[1][0] == "POST" and fake.calls[1][2]["items"] == {}
+
+
+def test_clear_requires_authorization_bearer():
+    s = Sess()
+    s.headers = {"h": "1"}
+    try:
+        cart.clear(s, http=FakeHttp({}))
+        assert False, "expected RuntimeError"
+    except RuntimeError as e:
+        assert "RL_AUTH" in str(e)
 
 
 def test_submit_stashes_last_response_items():
