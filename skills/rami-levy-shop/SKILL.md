@@ -44,7 +44,13 @@ Warn: the session **might be expired**. Ask them to refresh with the **same step
 
 Continue to the loop.
 
-**While shopping via tools:** keep Rami Levy tabs closed (or empty the UI cart first). The SPA and the agent both POST full-replace cart maps — last writer wins. Open the browser only at handoff (`open-checkout`).
+## Before cart building — warn the user
+
+**Before** the first `cart-add` / `cart-clear` / any cart mutation, warn the user and wait for acknowledgment:
+
+> Close any open Rami Levy tabs in the browser. Leave them closed until checkout. The site and this agent both write the full cart — if both are open, they race and undo each other.
+
+Do not start building the cart until they confirm tabs are closed (or that none were open). Only open the browser at handoff via `open-checkout`.
 
 ## Commands
 
@@ -65,11 +71,12 @@ Optional: `session --env PATH --cache PATH`, `search --store ID` (override).
 ## Loop
 
 1. **Session gate** (above) — then `session` (resets cart mirror).
-2. `cache-load` — match list phrases against `entries` by name when confident.
-3. For each unmatched phrase: `search <phrase>` → pick best `id` from `results` (you pick; no subprocess LLM).
-4. `cart-add <id> [qty]` for each pick. If `dead_ids` non-empty, re-search and try another id.
-5. Show the user the cart (`cart-show`); apply edits via add/drop.
-6. When user is happy: `cache-save`, then `open-checkout`. Stop. User finalizes delivery + payment in the browser.
+2. **Browser warning** (above) — wait for user ack before any cart mutation.
+3. `cache-load` — match list phrases against `entries` by name when confident.
+4. For each unmatched phrase: `search <phrase>` → pick best `id` from `results` (you pick; no subprocess LLM).
+5. `cart-add <id> [qty]` for each pick. If `dead_ids` non-empty, re-search and try another id.
+6. Show the user the cart (`cart-show`); apply edits via add/drop.
+7. When user is happy: `cache-save`, then `open-checkout`. Stop. User finalizes delivery + payment in the browser.
 
 ## Safety
 
