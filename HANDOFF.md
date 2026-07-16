@@ -17,7 +17,8 @@ memory `project_rami_levy_agent.md`.)
 1. **Cart:** high-level `cart-add` / `cart-drop` / `cart-show` / `cart-clear` —
    tool keeps mirror in `.rami-levy-state.json`, posts full map, reports dead ids.
 2. **Pref cache:** create if missing; resolve `--path` or `./cache.json` in cwd.
-3. **Skill:** lives in repo; symlink into `~/.claude/skills/rami-levy-shop`.
+3. **Skill:** lives in repo; symlink into `~/.claude/skills/` and
+   `~/.cursor/skills/` via `./scripts/install-skill.sh`.
 4. **Search:** projected fields + top-N (default 10).
 
 ## Run / test
