@@ -7,14 +7,7 @@ description: Build a Rami Levy grocery cart from a free-text shopping list via A
 
 Drive shopping from this session. You reason (resolve list → pick products → edit cart). Python tools only talk to Rami Levy APIs and print JSON. **Never pay** — there is no pay tool; hand off at checkout.
 
-## Setup (once per working directory)
-
 Repo: `~/Oren/lab/rami-levy-order-agent`
-
-```bash
-cd ~/Oren/lab/rami-levy-order-agent
-# needs probes/.session.env (auth); refresh via probes/extract_session.sh if stale
-```
 
 Run tools with:
 
@@ -26,6 +19,32 @@ PYTHONPATH=src python3 -m rami_levy.tools <cmd> ...
 (Or `pip install -e .` once, then `python3 -m rami_levy.tools …`.)
 
 All commands print JSON on stdout. Read that; do not invent product ids.
+
+## Session gate (before anything else)
+
+Check `probes/.session.env` in the repo (mtime / age). **Do not** call `session` until this passes — or the user has refreshed and confirmed.
+
+### Missing file
+
+Stop. Tell the user this is a **one-time setup** that lasts **~60 days**, then walk them through:
+
+1. Log into [rami-levy.co.il](https://www.rami-levy.co.il) in the browser.
+2. Add any item to the cart (triggers a cart POST).
+3. DevTools → Network → find `POST /api/v2/cart` → right-click → **Copy as cURL**.
+4. Save the cURL into `probes/.cart_curl.txt` (repo root relative).
+5. Run `./probes/extract_session.sh` — writes gitignored `probes/.session.env`.
+
+Wait until they say it's done, then continue.
+
+### File exists but older than 60 days
+
+Warn: the session **might be expired**. Ask them to refresh with the **same steps** above (overwrite `.cart_curl.txt`, re-run `extract_session.sh`). Proceed only after they confirm (or explicitly say to try anyway).
+
+### File exists and age ≤ 60 days
+
+Continue to the loop.
+
+**While shopping via tools:** keep Rami Levy tabs closed (or empty the UI cart first). The SPA and the agent both POST full-replace cart maps — last writer wins. Open the browser only at handoff (`open-checkout`).
 
 ## Commands
 
@@ -45,7 +64,7 @@ Optional: `session --env PATH --cache PATH`, `search --store ID` (override).
 
 ## Loop
 
-1. `session` — must be first (resets cart mirror).
+1. **Session gate** (above) — then `session` (resets cart mirror).
 2. `cache-load` — match list phrases against `entries` by name when confident.
 3. For each unmatched phrase: `search <phrase>` → pick best `id` from `results` (you pick; no subprocess LLM).
 4. `cart-add <id> [qty]` for each pick. If `dead_ids` non-empty, re-search and try another id.
@@ -57,7 +76,7 @@ Optional: `session --env PATH --cache PATH`, `search --store ID` (override).
 - No payment / place-order tool exists. Do not invent one.
 - Cart API is replace-semantics; the tools own the mirror — never forge a full cart map yourself.
 - System lines (e.g. delivery fee "מחיר משלוח") appear in `system`; never `cart-add` those ids.
-- Quantity strings are like `"1.00"` (site convention).
+- Quantity strings are like `"1.00"` (site convention). By-kilo produce uses decimals (`"1.50"`).
 
 ## Preference cache vs search
 
