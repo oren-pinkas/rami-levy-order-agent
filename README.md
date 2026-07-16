@@ -9,6 +9,11 @@ python3 -m pip install -e .
 ./scripts/install-skill.sh   # Claude Code + Cursor
 ```
 
+**LLM provider** — `config.json: "llm_provider"`:
+- `"cursor"` (default) — uses `cursor-agent` on your Cursor login.
+- `"cli"` — uses `claude -p` (needs an active Claude subscription).
+- `"api"` — Anthropic API; set `export ANTHROPIC_API_KEY=...`.
+
 Session auth (`probes/.session.env`) is handled by the skill on first use — one-time capture, lasts ~60 days.
 
 ## Use
