@@ -6,13 +6,12 @@ Your agent shops at Rami Levy — you pay.
 
 ```bash
 python3 -m pip install -e .
-./scripts/install-skill.sh   # Claude Code + Cursor
+./scripts/install-skill.sh
 ```
 
 **LLM provider** — `config.json: "llm_provider"`:
 - `"cursor"` (default) — uses `cursor-agent` on your Cursor login.
 - `"cli"` — uses `claude -p` (needs an active Claude subscription).
-- `"api"` — Anthropic API; set `export ANTHROPIC_API_KEY=...`.
 
 Session auth (`probes/.session.env`) is handled by the skill on first use — one-time capture, lasts ~60 days.
 
@@ -20,7 +19,7 @@ Session auth (`probes/.session.env`) is handled by the skill on first use — on
 
 Ask your agent to shop, e.g.:
 
-> Shop at Rami Levy: חלב, ביצים, ענבים
+> Shop at Rami Levy: חלב תנובה 2%, 2 קרטוני ביצים, נייר טואלט ליליֿ, קילו תפוחים ירוקים
 
 It builds the cart via API tools, shows you the picks, then opens checkout. You finalize delivery and payment in the browser. Confirmed picks land in `cache.json` for next time.
 
